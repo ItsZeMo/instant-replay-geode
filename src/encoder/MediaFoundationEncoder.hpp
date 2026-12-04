@@ -132,6 +132,7 @@ private:
     EncoderOpResult writeAudioLocked(bool isGameAudio, const float* pcmFloat, int numSamples, int channels,
                                      int sampleRate, int64_t timestampHns);
 
+    IMFByteStream* m_byteStream = nullptr;
     IMFSinkWriter* m_sinkWriter = nullptr;
     DWORD m_videoStreamIndex = 0;
     DWORD m_gameAudioStreamIndex = 1;

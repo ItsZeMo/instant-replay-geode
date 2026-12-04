@@ -202,7 +202,26 @@ ConcatResult concatenate(
     std::vector<StreamInfo> streams;
     LONGLONG videoFrameDurationHns = 0;
 
+    Com<IMFByteStream> outByteStream;
     Com<IMFSinkWriter> writer;
+    // Own the output byte stream explicitly and close it synchronously after releasing the sink
+    // writer so the OS file handle is never still open on an MF worker thread when the caller
+    // renames "*.mp4.part" -> "*.mp4" (or deletes a failed export).
+    struct OutputCloser {
+        Com<IMFSinkWriter>& writer;
+        Com<IMFByteStream>& stream;
+        bool finalized = false;
+        ~OutputCloser() {
+            writer.reset();
+            if (stream) {
+                if (finalized) {
+                    stream->Flush();
+                }
+                stream->Close();
+                stream.reset();
+            }
+        }
+    } outputCloser{writer, outByteStream};
     {
         Com<IMFMediaType> videoType;
         std::vector<Com<IMFMediaType>> audioTypes;
@@ -224,7 +243,16 @@ ConcatResult concatenate(
         // Explicit MP4 container so the exporter can write to a temporary "*.mp4.part" name (W3).
         writerAttr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
 
-        hr = MFCreateSinkWriterFromURL(outputPath.c_str(), NULL, writerAttr.get(), writer.put());
+        hr = MFCreateFile(
+            MF_ACCESSMODE_READWRITE,
+            MF_OPENMODE_DELETE_IF_EXIST,
+            MF_FILEFLAGS_NONE,
+            outputPath.c_str(),
+            outByteStream.put()
+        );
+        if (FAILED(hr) || !outByteStream) return fail("cannot create output file: " + hrText(hr));
+
+        hr = MFCreateSinkWriterFromURL(outputPath.c_str(), outByteStream.get(), writerAttr.get(), writer.put());
         if (FAILED(hr) || !writer) return fail("cannot create output file: " + hrText(hr));
 
         if (videoType) {
@@ -619,6 +647,13 @@ ConcatResult concatenate(
 
     hr = writer->Finalize();
     if (FAILED(hr)) return fail("finalizing MP4 failed: " + hrText(hr));
+    outputCloser.finalized = true;
+    writer.reset();
+    if (outByteStream) {
+        outByteStream->Flush();
+        outByteStream->Close();
+        outByteStream.reset();
+    }
     if (options.progressPermille) options.progressPermille->store(1000, std::memory_order_relaxed);
 
     res.success = true;

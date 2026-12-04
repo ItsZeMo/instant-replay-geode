@@ -31,6 +31,7 @@
 #include "recorder/MicMixFifo.hpp"
 #include "recorder/SegmentRules.hpp"
 #include "recorder/AudioQueuePolicy.hpp"
+#include "recorder/WinFileRename.hpp"
 
 #include "shared_pure_tests.hpp"
 
@@ -671,13 +672,18 @@ void testExportAudioSeamsW2() {
     int warnings = 0;
     opt.logWarn = [&warnings](const std::string& msg) { ++warnings; std::cout << "  warn: " << msg << "\n"; };
 
-    auto out = (tmp / L"w2_out.mp4.part").wstring(); // exporter writes a temporary *.mp4.part (W3)
-    auto res = replay::mfconcat::concatenate(inputs, out, 0.0, opt);
+    auto outPart = tmp / L"w2_out.mp4.part"; // exporter writes a temporary *.mp4.part (W3)
+    auto outFinal = tmp / L"w2_out.mp4";
+    auto res = replay::mfconcat::concatenate(inputs, outPart.wstring(), 0.0, opt);
     if (!res.success) std::cerr << "  concat error: " << res.error << "\n";
     CHECK(res.success);
     CHECK(std::abs(res.durationSeconds - 6.0) < 0.05);
     CHECK(progress.load() == 1000);
     CHECK(warnings == 0);
+    // Exporter must synchronously close its IMFByteStream so immediate rename succeeds on attempt 1.
+    auto mvRes = replay::renameExportedFileWin32(outPart, outFinal, 500, false);
+    CHECK(mvRes.success && mvRes.attempts == 1 && !mvRes.usedHardLinkFallback);
+    auto out = outFinal.wstring();
 
     for (UINT32 rate : {44100u, 48000u}) {
         auto left = decodeAudioTrack(out, rate);
@@ -789,6 +795,84 @@ bool mediaFoundationTestsAvailable(std::string& whyNot) {
     return false;
 }
 
+void testWinFileRenameRetry() {
+    std::cout << "[Test WinRename] Retry on transient sharing lock (32/33) & NTFS hard-link fallback...\n";
+    auto tmp = std::filesystem::temp_directory_path() / L"ir_host_test_rename";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp);
+
+    auto writeBytes = [](const std::filesystem::path& p, const std::string& content) {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        DWORD written = 0;
+        CHECK(WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) && written == content.size());
+        CloseHandle(h);
+    };
+    auto readBytes = [](const std::filesystem::path& p) -> std::string {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        char buf[128] = {};
+        DWORD got = 0;
+        CHECK(ReadFile(h, buf, sizeof(buf), &got, nullptr));
+        CloseHandle(h);
+        return std::string(buf, got);
+    };
+
+    // 1. Transient ERROR_SHARING_VIOLATION (32): scanner holds handle without FILE_SHARE_DELETE for ~100 ms.
+    {
+        auto src = tmp / L"replay_transient.mp4.part";
+        auto dst = tmp / L"replay_transient.mp4";
+        writeBytes(src, "transient-lock-payload");
+        HANDLE lockH = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lockH != INVALID_HANDLE_VALUE);
+        std::thread releaser([lockH]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CloseHandle(lockH);
+        });
+        auto r = replay::renameExportedFileWin32(src, dst, 2000, true);
+        releaser.join();
+        CHECK(r.success);
+        CHECK(!r.usedHardLinkFallback);
+        CHECK(r.attempts > 1);
+        CHECK(r.lastError == ERROR_SHARING_VIOLATION);
+        CHECK(!std::filesystem::exists(src));
+        CHECK(readBytes(dst) == "transient-lock-payload");
+    }
+
+    // 2. Persistent read-only lock exceeding retry budget -> NTFS hard-link fallback preserves the replay.
+    {
+        auto src = tmp / L"replay_hardlink.mp4.part";
+        auto dst = tmp / L"replay_hardlink.mp4";
+        writeBytes(src, "hardlink-fallback-payload");
+        HANDLE lockH = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lockH != INVALID_HANDLE_VALUE);
+        auto r = replay::renameExportedFileWin32(src, dst, 120, true);
+        CHECK(r.success);
+        CHECK(r.usedHardLinkFallback);
+        CHECK(r.cleanupPending);
+        CHECK(r.lastError == ERROR_SHARING_VIOLATION);
+        CHECK(readBytes(dst) == "hardlink-fallback-payload");
+        CloseHandle(lockH);
+        CHECK(DeleteFileW(src.c_str()));
+        CHECK(readBytes(dst) == "hardlink-fallback-payload");
+    }
+
+    // 3. Non-transient error (missing source) fails immediately without sleeping.
+    {
+        auto r = replay::renameExportedFileWin32(tmp / L"does_not_exist.mp4.part", tmp / L"out.mp4", 2000, true);
+        CHECK(!r.success);
+        CHECK(r.attempts == 1);
+        CHECK(r.lastError == ERROR_FILE_NOT_FOUND);
+    }
+
+    std::filesystem::remove_all(tmp, ec);
+    std::cout << "  PASS Test WinRename\n";
+}
+
 } // namespace
 
 int main() {
@@ -797,6 +881,7 @@ int main() {
 
     // Pure tests: always run (also on CI runners without Media Foundation); shared with macOS (K7).
     replay_host_tests::runSharedPureTests();
+    testWinFileRenameRetry();
 
     std::string whyNot;
     if (mediaFoundationTestsAvailable(whyNot)) {

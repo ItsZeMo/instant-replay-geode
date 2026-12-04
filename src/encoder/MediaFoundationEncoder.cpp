@@ -262,6 +262,11 @@ EncoderOpResult MediaFoundationEncoder::start(
             m_sinkWriter->Release();
             m_sinkWriter = nullptr;
         }
+        if (m_byteStream) {
+            m_byteStream->Close();
+            m_byteStream->Release();
+            m_byteStream = nullptr;
+        }
         DeleteFileW(outputPath.c_str());
     };
 
@@ -454,7 +459,7 @@ bool MediaFoundationEncoder::tryStartLocked(
     m_readbackMaxMbps = 0;
 
     ComRef<IMFAttributes> attr;
-    HRESULT hr = MFCreateAttributes(attr.put(), 3);
+    HRESULT hr = MFCreateAttributes(attr.put(), 4);
     if (FAILED(hr)) return recordFail(hr, "MFCreateAttributes: " + hrToString(hr));
     attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware ? TRUE : FALSE);
     // Disable Sink Writer internal sleep throttling so WriteSample can NEVER deadlock on shutdown
@@ -462,8 +467,18 @@ bool MediaFoundationEncoder::tryStartLocked(
     // and synthesizes silence on idle audio streams (#1).
     attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
     attr->SetUINT32(MF_LOW_LATENCY, TRUE);
+    attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
 
-    hr = MFCreateSinkWriterFromURL(outputPath.c_str(), NULL, attr.get(), &m_sinkWriter);
+    hr = MFCreateFile(
+        MF_ACCESSMODE_READWRITE,
+        MF_OPENMODE_DELETE_IF_EXIST,
+        MF_FILEFLAGS_NONE,
+        outputPath.c_str(),
+        &m_byteStream
+    );
+    if (FAILED(hr) || !m_byteStream) return recordFail(hr, "MFCreateFile: " + hrToString(hr));
+
+    hr = MFCreateSinkWriterFromURL(outputPath.c_str(), m_byteStream, attr.get(), &m_sinkWriter);
     if (FAILED(hr) || !m_sinkWriter) return recordFail(hr, "MFCreateSinkWriterFromURL: " + hrToString(hr));
 
     // 1-second GOP at the target frame rate (up to 240 FPS) instead of clamping 120/240 FPS to 60 (#8)
@@ -918,6 +933,11 @@ bool MediaFoundationEncoder::finish() {
 // Caller must hold m_mutex
 bool MediaFoundationEncoder::finishLocked() {
     if (!m_sinkWriter) {
+        if (m_byteStream) {
+            m_byteStream->Close();
+            m_byteStream->Release();
+            m_byteStream = nullptr;
+        }
         m_recording = false;
         return true;
     }
@@ -928,6 +948,14 @@ bool MediaFoundationEncoder::finishLocked() {
     }
     m_sinkWriter->Release();
     m_sinkWriter = nullptr;
+    if (m_byteStream) {
+        if (SUCCEEDED(hr) && m_recording) {
+            m_byteStream->Flush();
+        }
+        m_byteStream->Close();
+        m_byteStream->Release();
+        m_byteStream = nullptr;
+    }
     m_recording = false;
     return SUCCEEDED(hr);
 }

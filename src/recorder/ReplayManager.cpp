@@ -12,6 +12,7 @@
 #include <Geode/utils/async.hpp>
 #include <Geode/utils/file.hpp>
 #ifdef GEODE_IS_WINDOWS
+#include "WinFileRename.hpp"
 #include <windows.h>
 #elif defined(GEODE_IS_MACOS)
 #include "../platform/MacPlatformUtils.hpp"
@@ -2880,10 +2881,19 @@ bool ReplayManager::handleSaveRequest(
         releaseExportSegments(segsToMerge);
         if (result.success) {
 #ifdef GEODE_IS_WINDOWS
-            if (!MoveFileExW(writePath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                const DWORD moveErr = GetLastError();
+            const RenameFileResult mv = renameExportedFileWin32(writePath, finalPath);
+            if (!mv.success) {
                 result.success = false;
-                result.error = "cannot rename finished replay (error " + std::to_string(moveErr) + ")";
+                result.error = "cannot rename finished replay (error " + std::to_string(mv.lastError) + ")";
+            } else if (mv.usedHardLinkFallback) {
+                geode::log::warn(
+                    "Instant Replay: promoted finished replay via NTFS hard-link fallback after {} rename attempts ({} ms, last error {}); temp .part {}",
+                    mv.attempts, mv.waitedMs, mv.lastError,
+                    mv.cleanupPending ? "will be cleaned up on next launch" : "removed");
+            } else if (mv.attempts > 1) {
+                geode::log::info(
+                    "Instant Replay: rename succeeded after {} attempts ({} ms, transient lock error {})",
+                    mv.attempts, mv.waitedMs, mv.lastError);
             }
 #else
             // Same directory -> rename(2) is atomic: the replay appears complete or not at all (K2).
